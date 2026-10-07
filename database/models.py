@@ -24,6 +24,23 @@ class CompanyProfile(Base):
     certifications = Column(Text)
     completed_projects = Column(Text)
 
+class CompanyProject(Base):
+    __tablename__ = "company_projects"
+
+    id = Column(Integer, primary_key=True, index=True)
+
+    company_id = Column(
+        Integer,
+        ForeignKey("company_profiles.id")
+    )
+
+    project_name = Column(String(300))
+
+    domain = Column(String(200))
+
+    completion_year = Column(Integer)
+
+    description = Column(Text)
 
 class Requirement(Base):
     __tablename__ = "requirements"
