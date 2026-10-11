@@ -219,78 +219,87 @@ def match_requirements_to_company(
             "No requirements found for this tender."
         )
 
-    results = []
+    return [
+        match_single_requirement(requirement, company)
+        for requirement in requirements
+    ]
 
-    for requirement in requirements:
 
-        text = requirement.requirement_text.lower()
+def match_single_requirement(requirement, company):
+    """
+    Rule-based comparison of one requirement against
+    a company profile. Also used as the LLM fallback.
+    """
 
-        # Project requirement
-        if (
-            "completed" in text
-            and "project" in text
-        ):
-            project_result = calculate_project_match(
-                requirement.requirement_text,
-                company.completed_projects
-            )
+    requirement_text = requirement.requirement_text or ""
+    text = requirement_text.lower()
 
-            result = {
-                "requirement_id": requirement.id,
-                "category": requirement.requirement_type,
-                "requirement": requirement.requirement_text,
-                "mandatory": requirement.mandatory,
-                "status": (
-                    "MATCH"
-                    if project_result["match"] is True
-                    else "GAP"
-                    if project_result["match"] is False
-                    else "REVIEW"
-                ),
-                "score": project_result["score"],
-                "project_analysis": project_result
-            }
-
-            results.append(result)
-            continue
-
-        # Experience requirement
-        experience_result = calculate_experience_match(
-            requirement.requirement_text,
-            company.years_of_experience
+    # Project requirement
+    if (
+        "completed" in text
+        and "project" in text
+    ):
+        project_result = calculate_project_match(
+            requirement_text,
+            company.completed_projects or ""
         )
 
-        # Domain requirement
-        domain_result = calculate_domain_match(
-            requirement.requirement_text,
-            company.domains
-        )
-
-        scores = [
-            experience_result["score"],
-            domain_result["score"]
-        ]
-
-        score = sum(scores) / len(scores)
-
-        if score >= 0.8:
-            status = "MATCH"
-
-        elif score >= 0.5:
-            status = "REVIEW"
-
-        else:
-            status = "GAP"
-
-        results.append({
+        return {
             "requirement_id": requirement.id,
             "category": requirement.requirement_type,
-            "requirement": requirement.requirement_text,
+            "requirement": requirement_text,
             "mandatory": requirement.mandatory,
-            "status": status,
-            "score": round(score, 2),
-            "experience_analysis": experience_result,
-            "domain_analysis": domain_result
-        })
+            "status": (
+                "MATCH"
+                if project_result["match"] is True
+                else "GAP"
+                if project_result["match"] is False
+                else "REVIEW"
+            ),
+            "score": project_result["score"],
+            "reason": project_result["reason"],
+            "project_analysis": project_result
+        }
 
-    return results
+    # Experience requirement
+    experience_result = calculate_experience_match(
+        requirement_text,
+        company.years_of_experience or 0
+    )
+
+    # Domain requirement
+    domain_result = calculate_domain_match(
+        requirement_text,
+        company.domains or ""
+    )
+
+    scores = [
+        experience_result["score"],
+        domain_result["score"]
+    ]
+
+    score = sum(scores) / len(scores)
+
+    if score >= 0.8:
+        status = "MATCH"
+
+    elif score >= 0.5:
+        status = "REVIEW"
+
+    else:
+        status = "GAP"
+
+    return {
+        "requirement_id": requirement.id,
+        "category": requirement.requirement_type,
+        "requirement": requirement_text,
+        "mandatory": requirement.mandatory,
+        "status": status,
+        "score": round(score, 2),
+        "reason": " ".join([
+            experience_result["reason"],
+            domain_result["reason"],
+        ]),
+        "experience_analysis": experience_result,
+        "domain_analysis": domain_result
+    }

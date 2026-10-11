@@ -1,3 +1,4 @@
+
 import json
 import re
 from typing import List
@@ -7,9 +8,9 @@ from pydantic import BaseModel, field_validator
 from backend.llm_service import generate_response
 
 
-# =========================================================
+# ============================================================
 # Data Model
-# =========================================================
+# ============================================================
 
 class TenderRequirement(BaseModel):
     category: str
@@ -22,7 +23,7 @@ class TenderRequirement(BaseModel):
     @field_validator("category")
     @classmethod
     def validate_category(cls, value):
-        value = value.lower().strip()
+        value = str(value).lower().strip()
 
         allowed = {
             "eligibility",
@@ -34,61 +35,32 @@ class TenderRequirement(BaseModel):
         }
 
         if value not in allowed:
-            raise ValueError(
-                f"Invalid category: {value}"
-            )
+            return "other"
 
         return value
 
     @field_validator("confidence")
     @classmethod
     def validate_confidence(cls, value):
-        return max(
-            0.0,
-            min(1.0, value)
-        )
+        return max(0.0, min(1.0, float(value)))
 
 
-# =========================================================
+# ============================================================
 # Requirement Keywords
-# =========================================================
+# ============================================================
 
 REQUIREMENT_KEYWORDS = [
-    "minimum",
-    "required",
-    "must",
-    "shall",
-    "eligibility",
-    "qualification",
-    "experience",
-    "turnover",
-    "insurance",
-    "reference",
-    "references",
-    "deadline",
-    "contract",
-    "technical",
-    "certificate",
-    "certification",
-    "bim",
-    "employees",
-    "employee",
-    "financial",
-    "security",
-    "guarantee",
-    "penalty",
-    "payment",
-    "criteria",
-    "umsatz",
-    "mindestanforderung",
-    "nachweis",
-    "referenzen",
-    "versicherung",
-    "mitarbeiter",
-    "frist",
-    "eignung",
-    "ausschlussgründen",
-    "berufsregister",
+    "minimum", "required", "must", "shall",
+    "eligibility", "qualification", "experience",
+    "turnover", "insurance", "reference", "references",
+    "deadline", "contract", "technical", "certificate",
+    "certification", "bim", "employees", "employee",
+    "financial", "security", "guarantee", "penalty",
+    "payment", "criteria", "umsatz", "mindestanforderung",
+    "nachweis", "referenzen", "versicherung", "mitarbeiter",
+    "frist", "eignung", "ausschlussgründen",
+    "berufsregister", "submission", "electronic", "offer",
+    "bid", "capacity", "professional", "economic",
 ]
 
 
@@ -102,415 +74,299 @@ ALLOWED_CATEGORIES = {
 }
 
 
-# =========================================================
-# Page Relevance
-# =========================================================
-
-def is_relevant_page(text: str) -> bool:
-
-    text_lower = text.lower()
-
-    matches = sum(
-        1
-        for keyword in REQUIREMENT_KEYWORDS
-        if keyword in text_lower
-    )
-
-    return matches >= 2
+# ============================================================
+# Text Preparation
+# ============================================================
 
 
-# =========================================================
-# Extract Relevant Sentences
-# =========================================================
+def prepare_page_text(text: str, max_chars: int = 12000) -> str:
+    """Preserve the original order of tender text."""
+    if not text:
+        return ""
 
-def extract_relevant_text(
-    text: str,
-    max_chars: int = 2200
-) -> str:
-    """
-    Extract only sentences/lines likely to contain
-    requirements.
+    cleaned_lines = []
 
-    This keeps the local Llama prompt small.
-    """
+    for line in re.split(r"[\r\n]+", text):
+        line = re.sub(r"\s+", " ", line).strip()
+        if line:
+            cleaned_lines.append(line)
 
-    lines = re.split(
-        r"[\n\r]+",
-        text
-    )
+    # Do not reorder requirements and their surrounding context.
+    cleaned_text = "\n".join(cleaned_lines)
 
-    relevant = []
+    if len(cleaned_text) > max_chars:
+        print(
+            f"Warning: page text truncated from "
+            f"{len(cleaned_text)} to {max_chars} characters."
+        )
 
-    for line in lines:
-
-        line = line.strip()
-
-        if not line:
-            continue
-
-        lower = line.lower()
-
-        if any(
-            keyword in lower
-            for keyword in REQUIREMENT_KEYWORDS
-        ):
-            relevant.append(line)
-
-    result = "\n".join(
-        relevant
-    )
-
-    return result[:max_chars]
+    return cleaned_text[:max_chars]
 
 
-# =========================================================
-# Clean LLM JSON
-# =========================================================
+# ============================================================
+# Clean JSON
+# ============================================================
 
-def clean_json_response(
-    response: str
-) -> str:
+def clean_json_response(response: str) -> str:
+    """Extract the requirements array from the model's JSON response."""
 
     if not response:
         return "[]"
 
     response = response.strip()
 
-    response = response.replace(
-        "```json",
-        ""
+    response = re.sub(
+        r"```(?:json)?\s*",
+        "",
+        response,
+        flags=re.IGNORECASE,
     )
+    response = response.replace("```", "").strip()
 
-    response = response.replace(
-        "```JSON",
-        ""
-    )
+    # First handle the expected JSON object:
+    # {"requirements": [...]}
+    try:
+        parsed = json.loads(response)
 
-    response = response.replace(
-        "```",
-        ""
-    )
+        if isinstance(parsed, list):
+            return json.dumps(parsed)
 
-    response = response.strip()
+        if isinstance(parsed, dict):
+            requirements = parsed.get("requirements", [])
 
+            if isinstance(requirements, list):
+                return json.dumps(requirements)
+
+            raise ValueError(
+                "JSON field 'requirements' must be an array."
+            )
+
+    except json.JSONDecodeError:
+        pass
+
+    # Fallback for a response containing a bare JSON array.
     start = response.find("[")
-
     end = response.rfind("]")
 
-    if (
-        start != -1
-        and end != -1
-        and end > start
-    ):
-        return response[
-            start:end + 1
-        ]
+    if start != -1 and end > start:
+        return response[start:end + 1]
 
-    return response
+    raise ValueError("No valid requirements JSON array was found.")
 
 
-# =========================================================
+# ============================================================
 # Validate Requirements
-# =========================================================
+# ============================================================
 
 def validate_requirements(
     parsed,
-    page_number: int
+    page_number: int,
 ) -> List[TenderRequirement]:
 
-    if not isinstance(
-        parsed,
-        list
-    ):
+    if not isinstance(parsed, list):
         return []
 
     requirements = []
 
     for item in parsed:
-
-        if not isinstance(
-            item,
-            dict
-        ):
+        if not isinstance(item, dict):
             continue
 
-        if not {
-            "category",
-            "requirement_text",
-            "mandatory",
-        }.issubset(
-            item.keys()
-        ):
+        requirement_text = str(
+            item.get("requirement_text", "")
+        ).strip()
+
+        if not requirement_text:
             continue
+
+        category = str(
+            item.get("category", "other")
+        ).lower().strip()
+
+        if category not in ALLOWED_CATEGORIES:
+            category = "other"
+
+        mandatory_value = item.get("mandatory", False)
+
+        if isinstance(mandatory_value, bool):
+            mandatory = mandatory_value
+        else:
+            mandatory = str(mandatory_value).lower().strip() in {
+                "true",
+                "yes",
+                "required",
+                "mandatory",
+                "must",
+                "shall",
+            }
+
+        value = item.get("value")
+
+        if value is not None:
+            value = str(value).strip()
 
         try:
+            confidence = float(item.get("confidence", 0.8))
+        except (TypeError, ValueError):
+            confidence = 0.8
 
-            category = str(
-                item["category"]
-            ).lower().strip()
+        confidence = max(0.0, min(1.0, confidence))
 
-            if category not in ALLOWED_CATEGORIES:
-                continue
-
-            requirement_text = str(
-                item["requirement_text"]
-            ).strip()
-
-            if not requirement_text:
-                continue
-
-            mandatory_value = item.get(
-                "mandatory",
-                False
-            )
-
-            if isinstance(
-                mandatory_value,
-                bool
-            ):
-                mandatory = mandatory_value
-
-            else:
-                mandatory = str(
-                    mandatory_value
-                ).lower().strip() in {
-                    "true",
-                    "yes",
-                    "required",
-                    "mandatory",
-                }
-
-            value = item.get(
-                "value"
-            )
-
-            if value is not None:
-                value = str(
-                    value
-                ).strip()
-
-            confidence = float(
-                item.get(
-                    "confidence",
-                    0.8
-                )
-            )
-
-            confidence = max(
-                0.0,
-                min(
-                    1.0,
-                    confidence
-                )
-            )
-
-            requirement = TenderRequirement(
+        requirements.append(
+            TenderRequirement(
                 category=category,
                 requirement_text=requirement_text,
                 mandatory=mandatory,
                 value=value,
+                # Use the actual page being processed.
                 source_page=page_number,
                 confidence=confidence,
             )
-
-            requirements.append(
-                requirement
-            )
-
-        except (
-            TypeError,
-            ValueError,
-            KeyError,
-        ):
-            continue
+        )
 
     return requirements
 
 
-# =========================================================
-# Main Extraction Function
-# =========================================================
+# ============================================================
+# Extract Requirements
+# ============================================================
 
 def extract_requirements(
-    pages: List[dict]
+    pages: List[dict],
 ) -> List[TenderRequirement]:
 
     all_requirements = []
 
-    # =====================================================
-    # Find Relevant Pages
-    # =====================================================
-
-    relevant_pages = []
-
-    for page in pages:
-
-        text = page.get(
-            "text",
-            ""
-        ).strip()
-
-        if not text:
-            continue
-
-        if is_relevant_page(
-            text
-        ):
-            relevant_pages.append(
-                page
-            )
-
     print(
-        f"Found {len(relevant_pages)} potentially relevant pages "
-        f"out of {len(pages)} total pages."
+        f"Starting requirement extraction from {len(pages)} pages."
     )
 
-    # =====================================================
-    # Process Pages
-    # =====================================================
+    for page in pages:
+        page_number = page.get("page_number")
 
-    for page in relevant_pages:
+        page_text = str(page.get("text", "")).strip()
 
-        page_number = page[
-            "page_number"
-        ]
-
-        # -------------------------------------------------
-        # Extract only relevant lines.
-        # This is much smaller than sending the whole page.
-        # -------------------------------------------------
-
-        text = extract_relevant_text(
-            page["text"],
-            max_chars=2200
-        )
-
-        if not text:
-            print(
-                f"No relevant text found on page "
-                f"{page_number}."
-            )
+        if not page_text:
+            print(f"Skipping empty page {page_number}.")
             continue
 
-        print(
-            f"Extracting requirements from page "
-            f"{page_number}..."
-        )
+        text = prepare_page_text(page_text, max_chars=12000)
 
-        # =================================================
-        # Short Prompt
-        # =================================================
+        if not text:
+            print(f"No usable text on page {page_number}.")
+            continue
+
+        print(f"Extracting requirements from page {page_number}...")
 
         prompt = f"""
-Extract explicit tender requirements from the text below.
+You are an expert tender and procurement analyst.
 
-ONLY use the supplied text.
-DO NOT invent information.
+Analyze ONLY the supplied tender page.
 
-Return ONLY a JSON ARRAY.
+Extract explicit requirements, eligibility criteria, technical
+criteria, commercial conditions, legal conditions, and schedule
+requirements relevant to deciding whether a company should BID
+or NO-BID.
 
-Each item must contain:
+RULES:
+1. Use only the supplied page text. Never invent information.
+2. Preserve exact numbers, currencies, dates, deadlines, and units.
+3. Extract individual requirements separately.
+4. Include mandatory and important non-mandatory requirements.
+5. Set source_page to {page_number} for every requirement.
+6. Return an empty requirements array only if this page genuinely
+   contains no explicit tender requirements.
+7. Do not summarize the entire tender.
+8. Extract up to 20 individual requirements from this page.
+9. Return valid JSON only, with no Markdown or explanation.
+10. The top-level response MUST be a JSON object with a
+    "requirements" array.
 
-category
-requirement_text
-mandatory
-value
-source_page
-confidence
+A requirement may concern:
+- Minimum experience or turnover
+- Employee counts or professional registration
+- Certifications, insurance, or project references
+- Technical capability or BIM
+- Financial capacity, security, or guarantees
+- Submission or delivery deadlines
+- Contract, payment, or penalty conditions
+- Electronic submission, language, or joint bidding
+- Legal conditions or exclusion criteria
+
+Required JSON structure:
+{{
+  "requirements": [
+    {{
+      "category": "eligibility",
+      "requirement_text": "Minimum annual turnover of EUR 10 million",
+      "mandatory": true,
+      "value": "EUR 10 million",
+      "source_page": {page_number},
+      "confidence": 0.95
+    }}
+  ]
+}}
 
 Allowed categories:
+eligibility, technical, commercial, schedule, legal, other
 
-eligibility
-technical
-commercial
-schedule
-legal
-other
+If there are no requirements, return:
+{{"requirements": []}}
 
-Rules:
+PAGE NUMBER:
+{page_number}
 
-- Extract only explicit requirements.
-- Preserve numbers and EUR amounts.
-- Preserve dates and deadlines.
-- Preserve employee counts.
-- Preserve reference requirements.
-- Preserve insurance requirements.
-- Preserve BIM requirements.
-- Do not invent experience years.
-- Do not infer missing values.
-- Do not use outside knowledge.
-- source_page must be {page_number}.
-- If there are no requirements, return [].
-- Maximum 8 requirements.
-
-PAGE {page_number}:
-
+TENDER PAGE TEXT:
 {text}
 
-Return ONLY JSON.
+Return ONLY the JSON object.
 """
 
         try:
+            response = generate_response(prompt)
 
-            response = generate_response(
-                prompt
-            )
-
-            cleaned = clean_json_response(
-                response
-            )
-
-            try:
-
-                parsed = json.loads(
-                    cleaned
-                )
-
-            except json.JSONDecodeError:
-
-                print(
-                    f"Invalid JSON returned on "
-                    f"page {page_number}. Skipping page."
-                )
-
+            if not response:
+                print(f"No LLM response for page {page_number}.")
                 continue
+
+            cleaned = clean_json_response(response)
+            parsed = json.loads(cleaned)
 
             requirements = validate_requirements(
                 parsed,
-                page_number
+                page_number,
             )
-
-            for requirement in requirements:
-
-                all_requirements.append(
-                    requirement
-                )
-
-        except Exception as error:
 
             print(
-                f"Requirement extraction failed "
-                f"on page {page_number}: {error}"
+                f"Page {page_number}: "
+                f"{len(requirements)} requirements extracted."
             )
 
-    # =====================================================
-    # Remove Duplicates
-    # =====================================================
+            all_requirements.extend(requirements)
+
+        
+        except Exception as error:
+            print(
+                f"Requirement extraction failed on page "
+                f"{page_number}: "
+                f"{type(error).__name__}: {error}"
+            )
+
+
+    # ========================================================
+    # Remove duplicates
+    # ========================================================
 
     unique_requirements = []
-
     seen = set()
 
     for requirement in all_requirements:
-
         normalized_text = " ".join(
-            requirement.requirement_text
-            .lower()
-            .split()
+            requirement.requirement_text.lower().split()
         )
 
         key = (
-            requirement.category.lower(),
+            requirement.category,
             normalized_text,
             requirement.value,
         )
@@ -519,14 +375,11 @@ Return ONLY JSON.
             continue
 
         seen.add(key)
-
-        unique_requirements.append(
-            requirement
-        )
+        unique_requirements.append(requirement)
 
     print(
-        f"Extracted "
-        f"{len(unique_requirements)} unique requirements."
+        f"Extracted {len(unique_requirements)} "
+        f"unique requirements."
     )
 
     return unique_requirements

@@ -1,7 +1,9 @@
-import json
+
+import time
+
 from pydantic import BaseModel
 
-from backend.llm_service import generate_response
+from backend.llm_service import extract_json, generate_response
 
 
 class CapabilityMatch(BaseModel):
@@ -13,19 +15,22 @@ class CapabilityMatch(BaseModel):
     confidence: float
 
 
+def parse_json_response(response: str) -> dict:
+    return extract_json(response)
+
+
 def analyze_capability_match(
     requirement_id: int,
     requirement_text: str,
     mandatory: bool,
-    company_profile: dict
+    company_profile: dict,
 ):
+    start_time = time.monotonic()
+
     prompt = f"""
 You are an enterprise bid decision analyst.
-
-Your task is to compare ONE tender requirement
-against a company's capabilities.
-
-Do NOT invent information.
+Compare ONE tender requirement against the company's
+documented capabilities. Do not invent information.
 
 TENDER REQUIREMENT:
 {requirement_text}
@@ -41,73 +46,67 @@ Domains: {company_profile.get("domains")}
 Certifications: {company_profile.get("certifications")}
 Completed Projects: {company_profile.get("completed_projects")}
 
-Determine whether the company can satisfy the requirement.
-
 Allowed match_status values:
+MATCH, PARTIAL_MATCH, GAP, REVIEW
 
-MATCH
-PARTIAL_MATCH
-GAP
-REVIEW
+Use MATCH only when evidence clearly satisfies the requirement.
+Use PARTIAL_MATCH when evidence is incomplete.
+Use GAP only when available information demonstrates non-compliance.
+Use REVIEW when evidence is insufficient.
 
-Rules:
+Do not treat missing information as proof of a gap.
+Score and confidence must be between 0.0 and 1.0.
 
-MATCH:
-The available company information clearly satisfies the requirement.
-
-PARTIAL_MATCH:
-The company appears to satisfy part of the requirement,
-but some evidence is missing.
-
-GAP:
-The company clearly does not satisfy the requirement.
-
-REVIEW:
-There is insufficient information to make a reliable decision.
-
-Score:
-0.0 = complete gap
-0.5 = partial/uncertain
-1.0 = clear match
-
-Confidence must be between 0 and 1.
-
-Evidence must contain only information from the
-company profile.
-
-Return ONLY valid JSON.
-
-Format:
-
+Return ONLY one valid JSON object:
 {{
-    "requirement_id": {requirement_id},
-    "match_status": "MATCH",
-    "score": 1.0,
-    "reasoning": "Explain the comparison.",
-    "evidence": "Relevant company information.",
-    "confidence": 0.95
+  "requirement_id": {requirement_id},
+  "match_status": "REVIEW",
+  "score": 0.5,
+  "reasoning": "Explain the comparison.",
+  "evidence": "Evidence from the company profile or empty string.",
+  "confidence": 0.5
 }}
 """
 
-    response = generate_response(prompt)
-
     try:
-        data = json.loads(response)
+        print(f"[MATCH] Starting requirement {requirement_id}")
 
-        return CapabilityMatch(**data)
+        response = generate_response(prompt)
+        data = parse_json_response(response)
+        data["requirement_id"] = requirement_id
 
-    except (json.JSONDecodeError, ValueError, TypeError) as error:
+        result = CapabilityMatch(**data)
+
+        allowed_statuses = {
+            "MATCH", "PARTIAL_MATCH", "GAP", "REVIEW"
+        }
+
+        if result.match_status not in allowed_statuses:
+            raise ValueError(
+                f"Unsupported match_status: {result.match_status}"
+            )
 
         print(
-            f"Capability analysis failed for "
-            f"requirement {requirement_id}: {error}"
+            f"[MATCH] Requirement {requirement_id} completed "
+            f"in {time.monotonic() - start_time:.1f}s"
+        )
+        return result
+
+    except Exception as error:
+        print(
+            f"[MATCH] Requirement {requirement_id} failed after "
+            f"{time.monotonic() - start_time:.1f}s: "
+            f"{type(error).__name__}: {error}"
         )
 
         return CapabilityMatch(
             requirement_id=requirement_id,
             match_status="REVIEW",
             score=0.5,
-            reasoning="Unable to reliably analyze the requirement.",
+            reasoning=(
+                "The requirement could not be reliably analyzed. "
+                "Human review is required."
+            ),
             evidence="",
-            confidence=0.0
+            confidence=0.0,
         )
